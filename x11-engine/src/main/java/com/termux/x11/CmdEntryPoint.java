@@ -27,6 +27,7 @@ public class CmdEntryPoint {
     public native ParcelFileDescriptor getXConnection();
     public native ParcelFileDescriptor getLogcatOutput();
     public native void reportFatalError(String message);
+    public native void requestRedraw();
     public static native boolean connected();
 
     // Invoked from libXlorie native server thread

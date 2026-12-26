@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: x11-engine/src/main/jniLibs/arm64-v8a/libXlorie.so
-          key: xlorie-arm64-v8a-608e1825e1a76fe55f82ae3cedd53266a1a03d44-v4
+          key: xlorie-arm64-v8a-608e1825e1a76fe55f82ae3cedd53266a1a03d44-v5
 
       - name: Build native ARM64 libXlorie.so (on cache miss)
         if: steps.xlorie_cache.outputs.cache-hit != 'true'
@@ -195,6 +195,10 @@ jobs:
               "}"
           )
           new_conn = (
+              "extern \"C\" void aero_pump_redraw(void);\n"
+              "static void aeroRequestRedraw(__unused JNIEnv *env, __unused jobject cls) {\n"
+              "    aero_pump_redraw();\n"
+              "}\n\n"
               "int lorieCreateXConnection(void) {\n"
               "    struct timespec ts;\n"
               "    clock_gettime(CLOCK_REALTIME, &ts);\n"
@@ -222,8 +226,16 @@ jobs:
           )
           assert old_conn in txt, "lorieCreateXConnection block not found"
           txt = txt.replace(old_conn, new_conn, 1)
+
+          old_reg = "            {\"reportFatalError\", \"(Ljava/lang/String;)V\", (void *) &reportFatalError},"
+          new_reg = (
+              "            {\"reportFatalError\", \"(Ljava/lang/String;)V\", (void *) &reportFatalError},\n"
+              "            {\"requestRedraw\", \"()V\", (void *) &aeroRequestRedraw},"
+          )
+          assert old_reg in txt, "reportFatalError RegisterNatives entry not found"
+          txt = txt.replace(old_reg, new_reg, 1)
           open(p_cmd, "w", encoding="utf-8").write(txt)
-          print("Patched cmdentrypoint.cpp (singleton + IPC barrier + C telemetry).")
+          print("Patched cmdentrypoint.cpp (singleton + IPC barrier + requestRedraw + C telemetry).")
 
           # --- 2. InitOutput.c ---
           itxt = open(p_init, "r", encoding="utf-8").read()
@@ -237,12 +249,30 @@ jobs:
               "    extern void aero_signal_ipc_ready(void);\n"
               "    aero_signal_ipc_ready();\n\n"
               "    return TRUE;\n"
-              "}                               /* end lorieScreenInit */"
+              "}                               /* end lorieScreenInit */\n\n"
+              "void aero_pump_redraw(void) {\n"
+              "    static unsigned long s_pumps = 0;\n"
+              "    if (pScreenPtr && lorieActivityIsConnected()) {\n"
+              "        s_pumps++;\n"
+              "        if (s_pumps == 1 || s_pumps == 60) {\n"
+              "            extern void aero_xlorie_log(const char* fmt, ...);\n"
+              "            aero_xlorie_log(\"[c-lorie] aero_pump_redraw tick=%lu wait=%d draw=%d\",\n"
+              "                            s_pumps,\n"
+              "                            pvfb && pvfb->state ? (int)pvfb->state->waitForNextFrame : -1,\n"
+              "                            pvfb && pvfb->state ? (int)pvfb->state->drawRequested : -1);\n"
+              "        }\n"
+              "        if (s_pumps == 1 && pvfb && pvfb->state) {\n"
+              "            pvfb->state->drawRequested = TRUE;\n"
+              "        }\n"
+              "        QueueWorkProc(lorieRedraw, NULL, NULL);\n"
+              "        lorieWakeServer();\n"
+              "    }\n"
+              "}"
           )
           assert old_ready in itxt, "lorieScreenInit end not found in InitOutput.c"
           itxt = itxt.replace(old_ready, new_ready, 1)
           open(p_init, "w", encoding="utf-8").write(itxt)
-          print("Patched InitOutput.c (signals aero_signal_ipc_ready).")
+          print("Patched InitOutput.c (aero_signal_ipc_ready + aero_pump_redraw).")
 
           # --- 3. renderer.cpp ---
           rtxt = open(p_ren, "r", encoding="utf-8").read()
@@ -271,20 +301,35 @@ jobs:
 
           old_buf = (
               "    if (!expectedW || !expectedH || desc->height != expectedH ||\n"
-              "        (desc->width != alignedExpectedW && desc->width != expectedW)) {"
+              "        (desc->width != alignedExpectedW && desc->width != expectedW)) {\n"
+              "        log(\"Buffer %llu is not of expected size, expecting %dx%d or %dx%d, got %dx%d\",\n"
+              "            (unsigned long long) rootWindowTextureID, alignedExpectedW, expectedH, expectedW, expectedH,\n"
+              "            desc->width, desc->height);\n"
+              "        // Otherwise rendererShouldWait sees drawRequested or a pending cursor update and busy-spins\n"
+              "        // retrying this same mismatch instead of waiting for the buffer of the requested size.\n"
+              "        drawRequested = FALSE;\n"
+              "        *waitingForBuffers = true;\n"
+              "        return;\n"
+              "    }"
           )
           new_buf = (
               "    {\n"
               "        static int g_last_bw = -1, g_last_bh = -1, g_last_ew = -1, g_last_eh = -1;\n"
               "        if (g_last_bw != (int)desc->width || g_last_bh != (int)desc->height || g_last_ew != expectedW || g_last_eh != expectedH) {\n"
               "            g_last_bw = (int)desc->width; g_last_bh = (int)desc->height; g_last_ew = expectedW; g_last_eh = expectedH;\n"
-              "            aero_xlorie_log(\"[c-render] root_buffer_attached w=%u h=%u fmt=%d expected=%dx%d\", desc->width, desc->height, desc->format, expectedW, expectedH);\n"
+              "            aero_xlorie_log(\"[c-render] root_buffer_attached w=%u h=%u fmt=%u type=%u needs_upload=%d expected=%dx%d\", desc->width, desc->height, desc->format, desc->type, LorieBuffer_needsUpload(buffer) ? 1 : 0, expectedW, expectedH);\n"
               "        }\n"
               "    }\n"
-              "    if (!expectedW || !expectedH || desc->height != expectedH ||\n"
-              "        (desc->width != alignedExpectedW && desc->width != expectedW)) {"
+              "    if (desc->width > 0 && desc->height > 0 &&\n"
+              "        (!expectedW || !expectedH || desc->height != expectedH ||\n"
+              "        (desc->width != alignedExpectedW && desc->width != expectedW))) {\n"
+              "        aero_xlorie_log(\"[c-render] synced_expected=%ux%u (was %dx%d, aligned=%d)\", desc->width, desc->height, expectedW, expectedH, alignedExpectedW);\n"
+              "        expectedW = (int)desc->width;\n"
+              "        expectedH = (int)desc->height;\n"
+              "        alignedExpectedW = expectedW - (expectedW % CVT_H_GRANULARITY);\n"
+              "    }"
           )
-          assert old_buf in rtxt, "root buffer size check not found in renderer.cpp"
+          assert old_buf in rtxt, "root buffer size check block not found in renderer.cpp"
           rtxt = rtxt.replace(old_buf, new_buf, 1)
 
           old_swap = (
@@ -294,21 +339,38 @@ jobs:
           new_swap = (
               "    {\n"
               "        static unsigned long g_frames_presented = 0;\n"
-              "        static bool g_first_checked = false;\n"
-              "        if (!g_first_checked && win) {\n"
+              "        static bool g_non_black_logged = false;\n"
+              "        static int g_gl_err_logs = 0;\n"
+              "        GLenum gerr = glGetError();\n"
+              "        if (gerr != GL_NO_ERROR && g_gl_err_logs < 5) {\n"
+              "            g_gl_err_logs++;\n"
+              "            aero_xlorie_log(\"[c-render] gl_error=0x%x before swap (frame=%lu)\", gerr, g_frames_presented + 1);\n"
+              "        }\n"
+              "        unsigned long nextFrame = g_frames_presented + 1;\n"
+              "        bool sampleNow = !g_non_black_logged || nextFrame == 1 || nextFrame == 10 || nextFrame == 60 || (nextFrame % 180 == 0);\n"
+              "        if (sampleNow && win) {\n"
               "            int rw = ANativeWindow_getWidth(win);\n"
               "            int rh = ANativeWindow_getHeight(win);\n"
               "            if (rw > 4 && rh > 4) {\n"
+              "                int xs[3] = { rw / 4, rw / 2, (rw * 3) / 4 };\n"
+              "                int ys[3] = { rh / 4, rh / 2, (rh * 3) / 4 };\n"
               "                unsigned char px[4] = {0, 0, 0, 0};\n"
+              "                unsigned char cpx[4] = {0, 0, 0, 0};\n"
               "                int non_black = 0;\n"
-              "                for (int sy = 1; sy <= 3; sy++) {\n"
-              "                    for (int sx = 1; sx <= 3; sx++) {\n"
-              "                        glReadPixels((rw * sx) / 4, (rh * sy) / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);\n"
+              "                for (int sy = 0; sy < 3; sy++) {\n"
+              "                    for (int sx = 0; sx < 3; sx++) {\n"
+              "                        glReadPixels(xs[sx], ys[sy], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);\n"
+              "                        if (sx == 1 && sy == 1) { cpx[0] = px[0]; cpx[1] = px[1]; cpx[2] = px[2]; }\n"
               "                        if (px[0] > 4 || px[1] > 4 || px[2] > 4) non_black++;\n"
               "                    }\n"
               "                }\n"
-              "                aero_xlorie_log(\"[c-render] first_frame_presented w=%d h=%d non_black_px=%d/9\", rw, rh, non_black);\n"
-              "                if (non_black > 0) g_first_checked = true;\n"
+              "                if (!g_non_black_logged && non_black > 0) {\n"
+              "                    g_non_black_logged = true;\n"
+              "                    aero_xlorie_log(\"[c-render] first_non_black presented=%lu w=%d h=%d non_black_px=%d/9 center_rgb=(%u,%u,%u)\", nextFrame, rw, rh, non_black, cpx[0], cpx[1], cpx[2]);\n"
+              "                }\n"
+              "                if (nextFrame == 1 || nextFrame == 10 || nextFrame == 60 || (nextFrame % 180 == 0)) {\n"
+              "                    aero_xlorie_log(\"[c-render] frame_stats presented=%lu non_black_px=%d/9 center_rgb=(%u,%u,%u) gl_err=0x%x wait=%d\", nextFrame, non_black, cpx[0], cpx[1], cpx[2], gerr, (int)waitForNextFrame);\n"
+              "                }\n"
               "            }\n"
               "        }\n"
               "        if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE) {\n"
@@ -316,7 +378,7 @@ jobs:
               "            printEglError(\"Failed to swap buffers\", __LINE__);\n"
               "        } else {\n"
               "            g_frames_presented++;\n"
-              "            if (g_frames_presented == 1 || g_frames_presented % 60 == 0) {\n"
+              "            if (g_frames_presented == 1 || g_frames_presented == 10 || g_frames_presented == 60 || g_frames_presented % 180 == 0) {\n"
               "                aero_xlorie_log(\"[c-render] frames_presented=%lu\", g_frames_presented);\n"
               "            }\n"
               "        }\n"

@@ -2906,6 +2906,7 @@ class AeroDeskController(
                     }
                 }
 
+                nativeX11Engine.setHighRefreshPump(list.isNotEmpty())
                 _uiState.update {
                     it.copy(
                         x11Windows = list,

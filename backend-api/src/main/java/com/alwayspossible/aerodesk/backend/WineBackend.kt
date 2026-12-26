@@ -248,17 +248,18 @@ class WineBackend(
             appendLine("chmod 0700 \"\$R/tmp/runtime-root\" 2>/dev/null || true")
             appendLine("if [ ! -s \"\$R/etc/resolv.conf\" ]; then printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > \"\$R/etc/resolv.conf\"; fi")
             appendLine("if ! grep -qsE '^127\\.0\\.0\\.1[[:space:]]+localhost' \"\$R/etc/hosts\" 2>/dev/null; then printf '127.0.0.1 localhost\\n::1 localhost ip6-localhost ip6-loopback\\n' >> \"\$R/etc/hosts\"; fi")
-            appendLine("mountpoint -q \"\$R/proc\" || mount -t proc proc \"\$R/proc\"")
-            appendLine("mountpoint -q \"\$R/sys\" || mount -t sysfs sysfs \"\$R/sys\"")
-            appendLine("mountpoint -q \"\$R/dev\" || mount --bind /dev \"\$R/dev\"")
-            appendLine("mountpoint -q \"\$R/dev/pts\" || mount --bind /dev/pts \"\$R/dev/pts\"")
-            appendLine("mountpoint -q \"\$R/dev/shm\" || mount -t tmpfs -o mode=1777,size=256m tmpfs \"\$R/dev/shm\"")
+            appendLine(MOUNTINFO_HELPER_SH)
+            appendLine("is_mounted \"\$R/proc\" \"$PACK_ID/proc\" || mount -t proc proc \"\$R/proc\"")
+            appendLine("is_mounted \"\$R/sys\" \"$PACK_ID/sys\" || mount -t sysfs sysfs \"\$R/sys\"")
+            appendLine("is_mounted \"\$R/dev\" \"$PACK_ID/dev\" || mount --bind /dev \"\$R/dev\"")
+            appendLine("is_mounted \"\$R/dev/pts\" \"$PACK_ID/dev/pts\" || mount --bind /dev/pts \"\$R/dev/pts\"")
+            appendLine("is_mounted \"\$R/dev/shm\" \"$PACK_ID/dev/shm\" || mount -t tmpfs -o mode=1777,size=256m tmpfs \"\$R/dev/shm\"")
             appendLine("chmod 1777 \"\$R/dev/shm\" 2>/dev/null || true")
-            appendLine("if ! mountpoint -q \"\$R/tmp/.X11-unix\"; then mount --bind \"\$X\" \"\$R/tmp/.X11-unix\"; fi")
+            appendLine("if ! is_mounted \"\$R/tmp/.X11-unix\" \"$PACK_ID/tmp/.X11-unix\"; then mount --bind \"\$X\" \"\$R/tmp/.X11-unix\"; fi")
             appendLine("if [ ! -S \"\$R/tmp/.X11-unix/X0\" ]; then echo \"ERROR: X11 socket \$R/tmp/.X11-unix/X0 missing after bind mount (src=\$X)\" >&2; ls -la \"\$X\" \"\$R/tmp/.X11-unix\" >&2 || true; exit 41; fi")
-            appendLine("if ! mountpoint -q \"\$R/workspace\"; then mount --bind \"\$W\" \"\$R/workspace\"; fi")
+            appendLine("if ! is_mounted \"\$R/workspace\" \"$PACK_ID/workspace\"; then mount --bind \"\$W\" \"\$R/workspace\"; fi")
             if (hasPhoneDir) {
-                appendLine("if [ -d /storage/emulated/0 ]; then mountpoint -q \"\$R/mnt/phone\" || mount --bind /storage/emulated/0 \"\$R/mnt/phone\" 2>/dev/null || true; fi")
+                appendLine("if [ -d /storage/emulated/0 ]; then is_mounted \"\$R/mnt/phone\" \"$PACK_ID/mnt/phone\" || mount --bind /storage/emulated/0 \"\$R/mnt/phone\" 2>/dev/null || true; fi")
             }
         }
 
@@ -303,24 +304,36 @@ class WineBackend(
             timeoutMs = 4_000L
         )
 
-        // 2b. Deduplicate any existing x11-window-watch.py before starting strictly ONE detached instance
+        // 2b. Clean stale watcher logs/state and start strictly ONE verified watcher (after synchronous sweep above)
+        val myPidForWatch = android.os.Process.myPid()
         val startWatchScript = buildString {
             appendLine("set -e")
             appendLine("R='${shQuote(rootPath)}'")
+            appendLine("SELF='$myPidForWatch'")
             appendLine("for p in /proc/[0-9]*; do")
-            appendLine("  cmd=\$(tr '\\0' ' ' < \"\$p/cmdline\" 2>/dev/null || true)")
-            appendLine("  case \"\$cmd\" in *'/opt/aerodesk/x11-window-watch.py'*) kill -KILL \"\${p#/proc/}\" 2>/dev/null || true ;; esac")
+            appendLine("  pid=\"\${p#/proc/}\"")
+            appendLine("  if [ \"\$pid\" = \"\$SELF\" ] || [ \"\$pid\" = \"\$\$\" ] || [ \"\$pid\" = \"\$PPID\" ]; then continue; fi")
+            appendLine("  exe=\$(readlink \"\$p/exe\" 2>/dev/null || true)")
+            appendLine("  case \"\$exe\" in *python*)")
+            appendLine("    cmd=\$(tr '\\0' ' ' < \"\$p/cmdline\" 2>/dev/null || true)")
+            appendLine("    case \"\$cmd\" in *x11-window-watch*) kill -KILL \"\$pid\" 2>/dev/null || true ;; esac ;;")
+            appendLine("  esac")
             appendLine("done")
-            appendLine("rm -f \"\$R$WATCH_LOG_FILE\" \"\$R/tmp/.X11-unix/aerodesk-x11-windows.json\" \"\$R/tmp/.X11-unix/aerodesk-x11-windows.json.tmp\"")
-            appendLine("touch \"\$R$WATCH_LOG_FILE\"")
+            appendLine("rm -f \"\$R$WATCH_LOG_FILE\" \"\$R/tmp/aerodesk-x11-windows.json\" \"\$R/tmp/aerodesk-x11-windows.json.tmp\" \"\$R/tmp/.X11-unix/aerodesk-x11-windows.json\" \"\$R/tmp/.X11-unix/aerodesk-x11-windows.json.tmp\"")
+            appendLine(": > \"\$R$WATCH_LOG_FILE\"")
             appendLine("chmod 0644 \"\$R$WATCH_LOG_FILE\" 2>/dev/null || true")
             appendLine("setsid chroot \"\$R\" /usr/bin/env -i DISPLAY=:0 PATH=/usr/local/bin:/usr/bin:/bin /usr/bin/python3 -u /opt/aerodesk/x11-window-watch.py >> \"\$R$WATCH_LOG_FILE\" 2>&1 < /dev/null &")
             appendLine("WP=\$!")
-            appendLine("echo \"[x11-watch] started pid=\$WP on :0\" >> \"\$R$WATCH_LOG_FILE\"")
-            appendLine("echo \"WP:\$WP\"")
+            appendLine("sleep 0.2 2>/dev/null || sleep 1")
+            appendLine("if kill -0 \"\$WP\" 2>/dev/null; then")
+            appendLine("  echo \"[x11] Window watcher verified alive pid=\$WP\"")
+            appendLine("else")
+            appendLine("  echo \"[x11] Window watcher EXITED early (pid=\$WP)\"")
+            appendLine("  tail -n 8 \"\$R$WATCH_LOG_FILE\" 2>/dev/null || true")
+            appendLine("fi")
         }
         val watchRes = provider.exec(startWatchScript, timeoutMs = 6_000L)
-        onOutput("[x11] Window watcher launch: ${watchRes.stdout.trim().ifBlank { "started" }}")
+        onOutput(watchRes.stdout.trim().ifBlank { "[x11] Window watcher launch returned empty output" })
 
         // 3. Strict Wine 10.0 prefix check: also catch broken dosdevices/z: -> /workspace from older builds!
         val checkPrefixScript = buildString {
@@ -497,20 +510,22 @@ class WineBackend(
             appendLine("  SIG=\"\$1\"")
             appendLine("  for p in /proc/[0-9]*; do")
             appendLine("    pid=\"\${p#/proc/}\"")
-            appendLine("    [ \"\$pid\" = \"\$SELF\" ] && continue")
+            appendLine("    if [ \"\$pid\" = \"\$SELF\" ] || [ \"\$pid\" = \"\$\$\" ] || [ \"\$pid\" = \"\$PPID\" ]; then continue; fi")
+            appendLine("    exe=\$(readlink \"\$p/exe\" 2>/dev/null || true)")
+            appendLine("    case \"\$exe\" in /system/bin/sh|/bin/sh|/system/bin/su|/sbin/su|*/magisk*|*/ksu*) continue ;; esac")
             appendLine("    rt=\$(readlink \"\$p/root\" 2>/dev/null || true)")
             appendLine("    if [ \"\$rt\" = \"\$R\" ]; then kill -\$SIG \"\$pid\" 2>/dev/null || true; continue; fi")
-            appendLine("    exe=\$(readlink \"\$p/exe\" 2>/dev/null || true)")
-            appendLine("    cmd=\$(tr '\\0' ' ' < \"\$p/cmdline\" 2>/dev/null || true)")
             appendLine("    case \"\$exe\" in")
             appendLine("      *'(deleted)'*)")
-            appendLine("        case \"\$cmd\" in")
-            appendLine("          *wine64*|*wineserver64*|*openbox*|*x11-window-watch.py*) kill -\$SIG \"\$pid\" 2>/dev/null || true ;;")
+            appendLine("        case \"\$exe\" in")
+            appendLine("          *wine*|*box64*|*openbox*|*bash*|*runtime-packs*) kill -\$SIG \"\$pid\" 2>/dev/null || true; continue ;;")
             appendLine("        esac ;;")
             appendLine("    esac")
-            appendLine("    case \"\$cmd\" in")
-            appendLine("      *'/opt/aerodesk/x11-window-watch.py'*) kill -\$SIG \"\$pid\" 2>/dev/null || true ;;")
-            appendLine("      *'openbox'*)")
+            appendLine("    case \"\$exe\" in")
+            appendLine("      *python*)")
+            appendLine("        cmd=\$(tr '\\0' ' ' < \"\$p/cmdline\" 2>/dev/null || true)")
+            appendLine("        case \"\$cmd\" in *x11-window-watch*) kill -\$SIG \"\$pid\" 2>/dev/null || true ;; esac ;;")
+            appendLine("      *openbox*)")
             appendLine("        case \"\$rt\" in *runtime-packs*) kill -\$SIG \"\$pid\" 2>/dev/null || true ;; esac ;;")
             appendLine("    esac")
             appendLine("  done")
@@ -519,7 +534,10 @@ class WineBackend(
             appendLine("sleep 0.4 2>/dev/null || sleep 1")
             appendLine("kill_targets KILL")
         }
-        runCatching { provider.exec(sweepScript, timeoutMs = 8_000L) }
+        val res = runCatching { provider.exec(sweepScript, timeoutMs = 8_000L) }.getOrNull()
+        if (res != null && res.exitCode != 0) {
+            onOutput("[wine-x11] Process sweep exited ${res.exitCode}: ${res.stderr.trim().take(120)}")
+        }
     }
 
     suspend fun stopAndUnmountRootfs(
@@ -564,9 +582,10 @@ class WineBackend(
         val targets = listOf("tmp/.X11-unix", "mnt/phone", "workspace", "dev/shm", "dev/pts", "dev", "sys", "proc")
         val umountScript = buildString {
             appendLine("R='${shQuote(rootPath)}'")
+            appendLine(MOUNTINFO_HELPER_SH)
             for (rel in targets) {
                 appendLine("MP=\"\$R/$rel\"")
-                appendLine("if mountpoint -q \"\$MP\" 2>/dev/null; then umount \"\$MP\" 2>/dev/null || umount -l \"\$MP\" 2>/dev/null || true; fi")
+                appendLine("if is_mounted \"\$MP\" \"$PACK_ID/$rel\"; then umount \"\$MP\" 2>/dev/null || umount -l \"\$MP\" 2>/dev/null || true; fi")
             }
         }
         val res = provider.exec(umountScript, timeoutMs = 10_000L)
@@ -597,8 +616,9 @@ class WineBackend(
         val rootPath = runCatching { packDir.canonicalPath }.getOrNull() ?: return@withContext WineDiagnosticSnapshot()
         val probeScript = buildString {
             appendLine("R='${shQuote(rootPath)}'")
+            appendLine(MOUNTINFO_HELPER_SH)
             appendLine("for m in proc dev dev/shm tmp/.X11-unix workspace mnt/phone; do")
-            appendLine("  if awk -v t=\"\$R/\$m\" -v suf=\"pack-adreno-turnip-arm64/\$m\" '\$5 == t || index(\$5, suf) == (length(\$5) - length(suf) + 1) && length(\$5) >= length(suf) { ok=1 } END { exit !ok }' /proc/self/mountinfo 2>/dev/null; then")
+            appendLine("  if is_mounted \"\$R/\$m\" \"$PACK_ID/\$m\"; then")
             appendLine("    echo \"MNT:\$m=1\"")
             appendLine("  else echo \"MNT:\$m=0\"; fi")
             appendLine("done")
@@ -683,6 +703,13 @@ class WineBackend(
         private const val WINE_LOG_FILE = "/tmp/aerodesk-wine.log"
         private const val WATCH_LOG_FILE = "/tmp/.X11-unix/x11-watch.log"
         private const val MIN_WINE_RAM_MB = 6500L
+
+        private const val MOUNTINFO_HELPER_SH =
+            "is_mounted() { " +
+                "awk -v t=\"\$1\" -v s=\"/\$2\" " +
+                "'\$5 == t || (length(\$5) >= length(s) && substr(\$5, length(\$5) - length(s) + 1) == s) { ok=1 } END { exit !ok }' " +
+                "/proc/self/mountinfo 2>/dev/null; " +
+            "}"
 
         private val HARDENED_START_WINE_SH = """
             #!/usr/bin/env bash

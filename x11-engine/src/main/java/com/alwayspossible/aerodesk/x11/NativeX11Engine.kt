@@ -5,8 +5,10 @@ package com.alwayspossible.aerodesk.x11
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.system.Os
+import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.Surface
 import com.termux.x11.CmdEntryPoint
@@ -74,6 +76,46 @@ class NativeX11Engine(
     private var activeSurface: Surface? = null
     @Volatile
     private var preferredXkbRoot: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pumpActive = AtomicBoolean(false)
+    @Volatile
+    private var lastPumpNs = 0L
+    @Volatile
+    private var activeFrameIntervalNs = 33_000_000L // 30 Hz idle, 16ms when Win32 windows active
+
+    private val vsyncCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!pumpActive.get() || !globalServerStarted.get() || activeSurface?.isValid != true) {
+                pumpActive.set(false)
+                return
+            }
+            if (frameTimeNanos - lastPumpNs >= activeFrameIntervalNs) {
+                lastPumpNs = frameTimeNanos
+                runCatching { globalCmdEntryPoint?.requestRedraw() }
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    fun setHighRefreshPump(highRefresh: Boolean) {
+        activeFrameIntervalNs = if (highRefresh) 16_000_000L else 33_000_000L
+    }
+
+    private fun startVsyncPump() {
+        if (!pumpActive.compareAndSet(false, true)) return
+        mainHandler.post {
+            if (!pumpActive.get()) return@post
+            lastPumpNs = 0L
+            runCatching { Choreographer.getInstance().postFrameCallback(vsyncCallback) }
+        }
+    }
+
+    private fun stopVsyncPump() {
+        pumpActive.set(false)
+        mainHandler.post {
+            runCatching { Choreographer.getInstance().removeFrameCallback(vsyncCallback) }
+        }
+    }
 
     init {
         // Truncate native log once per fresh app process creation before first Xlorie start
@@ -234,11 +276,17 @@ class NativeX11Engine(
     private fun pushSurfaceAndWindowChange(viewW: Int, viewH: Int, reason: String) {
         val safeW = viewW.coerceAtLeast(1)
         val safeH = viewH.coerceAtLeast(1)
-        val (xorgW, xorgH) = computeLogicalXorgSize(safeW, safeH)
+        val cur = _status.value
+        val isStaleDefault = safeW == 1280 && safeH == 720 &&
+            cur.surfaceWidth > 0 && cur.surfaceHeight > 0 &&
+            (cur.surfaceWidth != 1280 || cur.surfaceHeight != 720)
+        val finalViewW = if (isStaleDefault) cur.surfaceWidth else safeW
+        val finalViewH = if (isStaleDefault) cur.surfaceHeight else safeH
+        val (xorgW, xorgH) = computeLogicalXorgSize(finalViewW, finalViewH)
         _status.update {
             it.copy(
-                surfaceWidth = safeW,
-                surfaceHeight = safeH,
+                surfaceWidth = finalViewW,
+                surfaceHeight = finalViewH,
                 xorgWidth = xorgW,
                 xorgHeight = xorgH
             )
@@ -250,10 +298,13 @@ class NativeX11Engine(
         }
         val lv = globalLorieView
         if (lv != null && lv.nativePtr != 0L) {
-            lv.updateViewport(0, 0, safeW, safeH, xorgW, xorgH, 0)
+            lv.updateViewport(0, 0, finalViewW, finalViewH, xorgW, xorgH, 0)
             lv.notifyWindowChange(xorgW, xorgH, 60, "AeroDesk")
         }
-        val msg = "surfaceChanged(valid=$validSurface, view=${safeW}x${safeH}) -> sendWindowChange(xorg=${xorgW}x${xorgH}, 60Hz) [$reason]"
+        if (validSurface && globalServerStarted.get()) {
+            startVsyncPump()
+        }
+        val msg = "surfaceChanged(valid=$validSurface, view=${finalViewW}x${finalViewH}) -> sendWindowChange(xorg=${xorgW}x${xorgH}, 60Hz) [$reason]"
         log("INFO", msg)
         appendNativeLog(msg)
     }
@@ -409,13 +460,19 @@ class NativeX11Engine(
             log("INFO", "Native X11 socket X0 bound cleanly at ${x11SocketFile.absolutePath}")
             handler.post {
                 tryConnectClient()
-                pushSurfaceAndWindowChange(safeW, safeH, "post-bind")
+                val cur = _status.value
+                val pushW = if (cur.surfaceWidth > 0) cur.surfaceWidth else safeW
+                val pushH = if (cur.surfaceHeight > 0) cur.surfaceHeight else safeH
+                pushSurfaceAndWindowChange(pushW, pushH, "post-bind")
                 // Re-send once after 350ms so Xorg InitOutput cannot miss initial EVENT_SCREEN_SIZE
                 handler.postDelayed({
                     tryConnectClient()
-                    val cur = _status.value
-                    if (cur.surfaceWidth > 0 && cur.surfaceHeight > 0) {
-                        pushSurfaceAndWindowChange(cur.surfaceWidth, cur.surfaceHeight, "post-bind-ack")
+                    val latest = _status.value
+                    if (latest.surfaceWidth > 0 && latest.surfaceHeight > 0) {
+                        pushSurfaceAndWindowChange(latest.surfaceWidth, latest.surfaceHeight, "post-bind-ack")
+                    }
+                    if (activeSurface?.isValid == true) {
+                        startVsyncPump()
                     }
                 }, 350L)
             }
@@ -514,6 +571,7 @@ class NativeX11Engine(
             if (surface.isValid) {
                 tryConnectClient()
                 pushSurfaceAndWindowChange(safeW, safeH, "attachSurface")
+                startVsyncPump()
             }
         }
     }
@@ -529,6 +587,7 @@ class NativeX11Engine(
     }
 
     fun detachSurface() {
+        stopVsyncPump()
         activeSurface = null
         surfaceReadyFlag = false
         surfaceReadyLatch = CountDownLatch(1)

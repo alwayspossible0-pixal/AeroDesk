@@ -303,10 +303,14 @@ class WineBackend(
             timeoutMs = 4_000L
         )
 
-        // 2b. Start x11-window-watch.py explicitly BEFORE wineboot/target .exe using bind-mounted /tmp/.X11-unix/
+        // 2b. Deduplicate any existing x11-window-watch.py before starting strictly ONE detached instance
         val startWatchScript = buildString {
             appendLine("set -e")
             appendLine("R='${shQuote(rootPath)}'")
+            appendLine("for p in /proc/[0-9]*; do")
+            appendLine("  cmd=\$(tr '\\0' ' ' < \"\$p/cmdline\" 2>/dev/null || true)")
+            appendLine("  case \"\$cmd\" in *'/opt/aerodesk/x11-window-watch.py'*) kill -KILL \"\${p#/proc/}\" 2>/dev/null || true ;; esac")
+            appendLine("done")
             appendLine("rm -f \"\$R$WATCH_LOG_FILE\" \"\$R/tmp/.X11-unix/aerodesk-x11-windows.json\" \"\$R/tmp/.X11-unix/aerodesk-x11-windows.json.tmp\"")
             appendLine("touch \"\$R$WATCH_LOG_FILE\"")
             appendLine("chmod 0644 \"\$R$WATCH_LOG_FILE\" 2>/dev/null || true")
@@ -594,7 +598,9 @@ class WineBackend(
         val probeScript = buildString {
             appendLine("R='${shQuote(rootPath)}'")
             appendLine("for m in proc dev dev/shm tmp/.X11-unix workspace mnt/phone; do")
-            appendLine("  if mountpoint -q \"\$R/\$m\" 2>/dev/null; then echo \"MNT:\$m=1\"; else echo \"MNT:\$m=0\"; fi")
+            appendLine("  if awk -v t=\"\$R/\$m\" -v suf=\"pack-adreno-turnip-arm64/\$m\" '\$5 == t || index(\$5, suf) == (length(\$5) - length(suf) + 1) && length(\$5) >= length(suf) { ok=1 } END { exit !ok }' /proc/self/mountinfo 2>/dev/null; then")
+            appendLine("    echo \"MNT:\$m=1\"")
+            appendLine("  else echo \"MNT:\$m=0\"; fi")
             appendLine("done")
             appendLine("if [ -f \"\$R/opt/aerodesk/wine/bin/wine\" ]; then")
             appendLine("  EM=\$(od -An -t u2 -j 18 -N 2 \"\$R/opt/aerodesk/wine/bin/wine\" 2>/dev/null | tr -d '[:space:]' || true)")
@@ -842,11 +848,11 @@ class WineBackend(
 
             def main():
                 log_msg(f"started pid={os.getpid()} on {DISPLAY}")
-                seen = set()
+                last_state = {}
                 while True:
                     try:
                         windows = []
-                        current_ids = set()
+                        cur_state = {}
                         for wid in collect_candidate_ids():
                             geom = parse_wininfo(wid)
                             if geom is None:
@@ -855,9 +861,11 @@ class WineBackend(
                             title, decorated, wtype = parse_props(wid)
                             if title.strip().lower() in IGNORE_TITLES:
                                 continue
-                            current_ids.add(wid)
-                            if wid not in seen:
-                                log_msg(f"mapped {wid} \"{title}\" {w}x{h}+{x}+{y} decorated={decorated}")
+                            sig = (title, x, y, w, h, decorated)
+                            cur_state[wid] = sig
+                            if last_state.get(wid) != sig:
+                                verb = "mapped" if wid not in last_state else "updated"
+                                log_msg(f"{verb} {wid} \"{title}\" {w}x{h}+{x}+{y} decorated={decorated}")
                             windows.append({
                                 "id": wid,
                                 "title": title,
@@ -868,9 +876,9 @@ class WineBackend(
                                 "decorated": decorated,
                                 "windowType": wtype,
                             })
-                        for gone in (seen - current_ids):
+                        for gone in (set(last_state.keys()) - set(cur_state.keys())):
                             log_msg(f"unmapped {gone}")
-                        seen = current_ids
+                        last_state = cur_state
                         payload = json.dumps({"windows": windows, "updatedAt": time.time()})
                         write_atomic(MIRROR_OUT, MIRROR_TMP, payload)
                         write_atomic(OUT_FILE, TMP_FILE, payload)

@@ -2662,6 +2662,16 @@ class AeroDeskController(
                 if (backendId == "wine-desktop" && line.contains("Initializing Wine 10.0 prefix", ignoreCase = true)) {
                     _uiState.update { it.copy(wineStatusToast = "Initializing Wine 10.0 prefix (first boot ~30s)...") }
                 }
+                if (backendId == "wine-desktop" && line.contains("dimensions:")) {
+                    Regex("dimensions:\\s*(\\d+)x(\\d+)").find(line)?.let { m ->
+                        val aw = m.groupValues[1].toIntOrNull() ?: 0
+                        val ah = m.groupValues[2].toIntOrNull() ?: 0
+                        if (aw > 0 && ah > 0) {
+                            nativeX11Engine.syncActualXorgSize(aw, ah)
+                            _uiState.update { it.copy(x11Status = nativeX11Engine.status.value) }
+                        }
+                    }
+                }
             }
             _uiState.update { state ->
                 val updatedCards = state.backendCards.map { card ->

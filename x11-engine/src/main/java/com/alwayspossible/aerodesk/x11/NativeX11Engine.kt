@@ -219,6 +219,18 @@ class NativeX11Engine(
         return xorgW to xorgH
     }
 
+    fun syncActualXorgSize(actualW: Int, actualH: Int) {
+        if (actualW <= 0 || actualH <= 0) return
+        val cur = _status.value
+        if (cur.xorgWidth == actualW && cur.xorgHeight == actualH) return
+        _status.update { it.copy(xorgWidth = actualW, xorgHeight = actualH) }
+        log("INFO", "[c-lorie] Synced actual Xorg screen size from xdpyinfo: ${actualW}x${actualH}")
+        val lv = globalLorieView
+        if (lv != null && lv.nativePtr != 0L && cur.surfaceWidth > 0 && cur.surfaceHeight > 0) {
+            lv.updateViewport(0, 0, cur.surfaceWidth, cur.surfaceHeight, actualW, actualH, 0)
+        }
+    }
+
     private fun pushSurfaceAndWindowChange(viewW: Int, viewH: Int, reason: String) {
         val safeW = viewW.coerceAtLeast(1)
         val safeH = viewH.coerceAtLeast(1)
@@ -309,7 +321,7 @@ class NativeX11Engine(
                     Os.setenv("XDG_RUNTIME_DIR", x11TmpDir.absolutePath, true)
                     Os.setenv("DISPLAY", ":0", true)
                     Os.setenv("XKB_CONFIG_ROOT", resolvedXkb, true)
-                    Os.setenv("TERMUX_X11_DEBUG", "1", true)
+                    Os.setenv("AERODESK_XLORIE_LOG", nativeLogFile.absolutePath, true)
                 }
 
                 val entry = CmdEntryPoint(object : CmdEntryPoint.Listener {
@@ -347,7 +359,7 @@ class NativeX11Engine(
                 if (ok) {
                     globalServerStarted.set(true)
                     startOk.set(true)
-                    startNativeLogDrain(entry)
+                    // Direct C-level telemetry writes straight to AERODESK_XLORIE_LOG (no broken p[1] pipe read!)
                 } else {
                     val errMsg = "CmdEntryPoint.start(:0) returned false (check xlorie-native.log / XKB_CONFIG_ROOT)."
                     log("ERROR", errMsg)
@@ -449,6 +461,7 @@ class NativeX11Engine(
             return
         }
         runCatching {
+            // Native lorieCreateXConnection blocks briefly on g_aero_ready_cond until lorieScreenInit completes
             val pfd: ParcelFileDescriptor? = entry.xConnection
             if (pfd != null) {
                 lv.attachConnectionFd(pfd.detachFd())

@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: x11-engine/src/main/jniLibs/arm64-v8a/libXlorie.so
-          key: xlorie-arm64-v8a-608e1825e1a76fe55f82ae3cedd53266a1a03d44-v3
+          key: xlorie-arm64-v8a-608e1825e1a76fe55f82ae3cedd53266a1a03d44-v4
 
       - name: Build native ARM64 libXlorie.so (on cache miss)
         if: steps.xlorie_cache.outputs.cache-hit != 'true'
@@ -94,19 +94,50 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/termux/termux-x11.git "${X11_SRC}"
           git -C "${X11_SRC}" checkout 608e1825e1a76fe55f82ae3cedd53266a1a03d44
           git -C "${X11_SRC}" submodule update --init --recursive --jobs 8 --depth 1
-          # Patch lorieStartServer (singleton guard) and renderer.cpp (frame & non-black pixel telemetry)
-          python3 - "${X11_SRC}/lorie/src/main/cpp/lorie/cmdentrypoint.cpp" "${X11_SRC}/lorie/src/main/cpp/lorie/renderer.cpp" <<'PY'
+          # Patch cmdentrypoint.cpp, InitOutput.c, and renderer.cpp:
+          # - Strict process-lifetime singleton guard on lorieStartServer
+          # - Native IPC readiness barrier (prevents connect() racing dix_main InitOutput)
+          # - Direct C-level telemetry written to AERODESK_XLORIE_LOG (fprintf + fflush)
+          python3 - "${X11_SRC}/lorie/src/main/cpp/lorie/cmdentrypoint.cpp" "${X11_SRC}/lorie/src/main/cpp/lorie/xserver/InitOutput.c" "${X11_SRC}/lorie/src/main/cpp/lorie/renderer.cpp" <<'PY'
           import sys
-          p_cmd, p_ren = sys.argv[1], sys.argv[2]
+          p_cmd, p_init, p_ren = sys.argv[1], sys.argv[2], sys.argv[3]
+
+          # --- 1. cmdentrypoint.cpp ---
           txt = open(p_cmd, "r", encoding="utf-8").read()
           old_sig = "bool lorieStartServer(int serverArgc, char** serverArgv, JavaVM* javaVm, const lorieServerHost* serverHost) {\n    pthread_t t;"
           new_sig = (
+              "#include <cstdarg>\n"
+              "#include <ctime>\n"
               "static pthread_mutex_t g_lorie_lock = PTHREAD_MUTEX_INITIALIZER;\n"
-              "static int g_lorie_started = 0;\n\n"
+              "static int g_lorie_started = 0;\n"
+              "static pthread_mutex_t g_aero_ready_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+              "static pthread_cond_t g_aero_ready_cond = PTHREAD_COND_INITIALIZER;\n"
+              "static int g_aero_ipc_ready = 0;\n\n"
+              "extern \"C\" void aero_xlorie_log(const char* fmt, ...) {\n"
+              "    const char* path = getenv(\"AERODESK_XLORIE_LOG\");\n"
+              "    if (!path || !path[0]) return;\n"
+              "    FILE* fp = fopen(path, \"a\");\n"
+              "    if (!fp) return;\n"
+              "    va_list ap;\n"
+              "    va_start(ap, fmt);\n"
+              "    vfprintf(fp, fmt, ap);\n"
+              "    va_end(ap);\n"
+              "    fputc('\\n', fp);\n"
+              "    fflush(fp);\n"
+              "    fclose(fp);\n"
+              "}\n\n"
+              "extern \"C\" void aero_signal_ipc_ready(void) {\n"
+              "    pthread_mutex_lock(&g_aero_ready_lock);\n"
+              "    g_aero_ipc_ready = 1;\n"
+              "    pthread_cond_broadcast(&g_aero_ready_cond);\n"
+              "    pthread_mutex_unlock(&g_aero_ready_lock);\n"
+              "    aero_xlorie_log(\"[c-lorie] server_ready (lorieScreenInit complete)\");\n"
+              "}\n\n"
               "bool lorieStartServer(int serverArgc, char** serverArgv, JavaVM* javaVm, const lorieServerHost* serverHost) {\n"
               "    pthread_t t;\n"
               "    pthread_mutex_lock(&g_lorie_lock);\n"
               "    if (g_lorie_started != 0) {\n"
+              "        aero_xlorie_log(\"[native] Xlorie already active on :0; reusing singleton instance\");\n"
               "        log(INFO, \"[native] Xlorie already active on :0; reusing singleton instance\");\n"
               "        pthread_mutex_unlock(&g_lorie_lock);\n"
               "        return true;\n"
@@ -114,8 +145,9 @@ jobs:
               "    g_lorie_started = 1;\n"
               "    pthread_mutex_unlock(&g_lorie_lock);"
           )
-          assert old_sig in txt, "lorieStartServer signature not found in cmdentrypoint.cpp"
+          assert old_sig in txt, "lorieStartServer signature not found"
           txt = txt.replace(old_sig, new_sig, 1)
+
           old_xkb_fail = (
               "    if (!getenv(\"XKB_CONFIG_ROOT\")) {\n"
               "        char* error = (char*) \"$XKB_CONFIG_ROOT is not set. Normally it is pointing to /usr/share/X11/xkb of a container.\";\n"
@@ -131,16 +163,139 @@ jobs:
           )
           assert old_xkb_fail in txt, "XKB_CONFIG_ROOT fail block not found"
           txt = txt.replace(old_xkb_fail, new_xkb_fail, 1)
-          open(p_cmd, "w", encoding="utf-8").write(txt)
-          print("Patched lorieStartServer with process-lifetime singleton guard.")
 
+          old_cfg = (
+              "                    lorieConfigureNotify(e->screenSize.width, e->screenSize.height, e->screenSize.framerate, e->screenSize.name_size, e->screenSize.name);\n"
+              "                    free(e);\n"
+              "                    return TRUE;"
+          )
+          new_cfg = (
+              "                    int reqW = e->screenSize.width, reqH = e->screenSize.height;\n"
+              "                    lorieConfigureNotify(reqW, reqH, e->screenSize.framerate, e->screenSize.name_size, e->screenSize.name);\n"
+              "                    aero_xlorie_log(\"[c-lorie] recv_window_change req=%dx%d -> applied=%dx%d\", reqW, reqH, pScreenPtr ? pScreenPtr->width : -1, pScreenPtr ? pScreenPtr->height : -1);\n"
+              "                    if (pScreenPtr) { lorieWakeRenderer(); }\n"
+              "                    free(e);\n"
+              "                    return TRUE;"
+          )
+          assert old_cfg in txt, "EVENT_SCREEN_SIZE lorieConfigureNotify block not found"
+          txt = txt.replace(old_cfg, new_cfg, 1)
+
+          old_conn = (
+              "int lorieCreateXConnection(void) {\n"
+              "    int client[2];\n"
+              "    socketpair(AF_UNIX, SOCK_STREAM, 0, client);\n"
+              "    QueueWorkProc(+[](__unused ClientPtr pClient, void *closure) -> Bool {\n"
+              "        InputThreadRegisterDev((int) (int64_t) closure, handleLorieEvents, nullptr);\n"
+              "        conn_fd = (int) (int64_t) closure;\n"
+              "        lorieActivityConnected();\n"
+              "        return TRUE;\n"
+              "    }, nullptr, (void*) (int64_t) client[1]);\n"
+              "    lorieWakeServer();\n"
+              "    return client[0];\n"
+              "}"
+          )
+          new_conn = (
+              "int lorieCreateXConnection(void) {\n"
+              "    struct timespec ts;\n"
+              "    clock_gettime(CLOCK_REALTIME, &ts);\n"
+              "    ts.tv_sec += 5;\n"
+              "    pthread_mutex_lock(&g_aero_ready_lock);\n"
+              "    while (!g_aero_ipc_ready) {\n"
+              "        if (pthread_cond_timedwait(&g_aero_ready_cond, &g_aero_ready_lock, &ts) == ETIMEDOUT) break;\n"
+              "    }\n"
+              "    int isReady = g_aero_ipc_ready;\n"
+              "    pthread_mutex_unlock(&g_aero_ready_lock);\n"
+              "    int client[2];\n"
+              "    socketpair(AF_UNIX, SOCK_STREAM, 0, client);\n"
+              "    aero_xlorie_log(\"[c-lorie] server_ready=%d ipc_fd_pair=(%d,%d)\", isReady, client[0], client[1]);\n"
+              "    QueueWorkProc(+[](__unused ClientPtr pClient, void *closure) -> Bool {\n"
+              "        int sfd = (int) (int64_t) closure;\n"
+              "        InputThreadRegisterDev(sfd, handleLorieEvents, nullptr);\n"
+              "        conn_fd = sfd;\n"
+              "        aero_xlorie_log(\"[c-lorie] ipc_registered conn_fd=%d\", conn_fd);\n"
+              "        lorieActivityConnected();\n"
+              "        return TRUE;\n"
+              "    }, nullptr, (void*) (int64_t) client[1]);\n"
+              "    lorieWakeServer();\n"
+              "    return client[0];\n"
+              "}"
+          )
+          assert old_conn in txt, "lorieCreateXConnection block not found"
+          txt = txt.replace(old_conn, new_conn, 1)
+          open(p_cmd, "w", encoding="utf-8").write(txt)
+          print("Patched cmdentrypoint.cpp (singleton + IPC barrier + C telemetry).")
+
+          # --- 2. InitOutput.c ---
+          itxt = open(p_init, "r", encoding="utf-8").read()
+          old_ready = (
+              "    miSyncShmScreenInit(pScreen);\n\n"
+              "    return TRUE;\n"
+              "}                               /* end lorieScreenInit */"
+          )
+          new_ready = (
+              "    miSyncShmScreenInit(pScreen);\n"
+              "    extern void aero_signal_ipc_ready(void);\n"
+              "    aero_signal_ipc_ready();\n\n"
+              "    return TRUE;\n"
+              "}                               /* end lorieScreenInit */"
+          )
+          assert old_ready in itxt, "lorieScreenInit end not found in InitOutput.c"
+          itxt = itxt.replace(old_ready, new_ready, 1)
+          open(p_init, "w", encoding="utf-8").write(itxt)
+          print("Patched InitOutput.c (signals aero_signal_ipc_ready).")
+
+          # --- 3. renderer.cpp ---
           rtxt = open(p_ren, "r", encoding="utf-8").read()
+          old_egl = "    log(\"Xlorie: Initialized EGL version %d.%d\\n\", major, minor);"
+          new_egl = (
+              "    extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
+              "    aero_xlorie_log(\"[c-render] egl_init ok=1 ver=%d.%d err=0x%x\", major, minor, eglGetError());\n"
+              "    log(\"Xlorie: Initialized EGL version %d.%d\\n\", major, minor);"
+          )
+          assert old_egl in rtxt, "eglInitialize log line not found"
+          rtxt = rtxt.replace(old_egl, new_egl, 1)
+
+          old_sfc = (
+              "    sfc = eglCreateWindowSurface(egl_display, cfg, win, nullptr);\n"
+              "    if (sfc == EGL_NO_SURFACE)\n"
+              "        return vprintEglError(\"eglCreateWindowSurface failed\", __LINE__);"
+          )
+          new_sfc = (
+              "    extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
+              "    sfc = eglCreateWindowSurface(egl_display, cfg, win, nullptr);\n"
+              "    aero_xlorie_log(\"[c-render] egl_surface ok=%d w=%d h=%d err=0x%x\", sfc != EGL_NO_SURFACE ? 1 : 0, width, height, eglGetError());\n"
+              "    if (sfc == EGL_NO_SURFACE)\n"
+              "        return vprintEglError(\"eglCreateWindowSurface failed\", __LINE__);"
+          )
+          assert old_sfc in rtxt, "eglCreateWindowSurface block not found"
+          rtxt = rtxt.replace(old_sfc, new_sfc, 1)
+
+          old_buf = (
+              "    if (!expectedW || !expectedH || desc->height != expectedH ||\n"
+              "        (desc->width != alignedExpectedW && desc->width != expectedW)) {"
+          )
+          new_buf = (
+              "    {\n"
+              "        static int g_last_bw = -1, g_last_bh = -1, g_last_ew = -1, g_last_eh = -1;\n"
+              "        if (g_last_bw != (int)desc->width || g_last_bh != (int)desc->height || g_last_ew != expectedW || g_last_eh != expectedH) {\n"
+              "            extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
+              "            g_last_bw = (int)desc->width; g_last_bh = (int)desc->height; g_last_ew = expectedW; g_last_eh = expectedH;\n"
+              "            aero_xlorie_log(\"[c-render] root_buffer_attached w=%u h=%u fmt=%d expected=%dx%d\", desc->width, desc->height, desc->format, expectedW, expectedH);\n"
+              "        }\n"
+              "    }\n"
+              "    if (!expectedW || !expectedH || desc->height != expectedH ||\n"
+              "        (desc->width != alignedExpectedW && desc->width != expectedW)) {"
+          )
+          assert old_buf in rtxt, "root buffer size check not found in renderer.cpp"
+          rtxt = rtxt.replace(old_buf, new_buf, 1)
+
           old_swap = (
               "    if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE)\n"
               "        printEglError(\"Failed to swap buffers\", __LINE__);"
           )
           new_swap = (
               "    {\n"
+              "        extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
               "        static unsigned long g_frames_presented = 0;\n"
               "        static bool g_first_checked = false;\n"
               "        if (!g_first_checked && win) {\n"
@@ -155,16 +310,17 @@ jobs:
               "                        if (px[0] > 4 || px[1] > 4 || px[2] > 4) non_black++;\n"
               "                    }\n"
               "                }\n"
-              "                log(\"Xlorie: first_frame_presented %dx%d non_black_sample=%d/9\", rw, rh, non_black);\n"
+              "                aero_xlorie_log(\"[c-render] first_frame_presented w=%d h=%d non_black_px=%d/9\", rw, rh, non_black);\n"
               "                if (non_black > 0) g_first_checked = true;\n"
               "            }\n"
               "        }\n"
               "        if (eglSwapBuffers(egl_display, sfc) != EGL_TRUE) {\n"
+              "            aero_xlorie_log(\"[c-render] eglSwapBuffers FAILED err=0x%x\", eglGetError());\n"
               "            printEglError(\"Failed to swap buffers\", __LINE__);\n"
               "        } else {\n"
               "            g_frames_presented++;\n"
               "            if (g_frames_presented == 1 || g_frames_presented % 60 == 0) {\n"
-              "                log(\"Xlorie: frames_presented=%lu\", g_frames_presented);\n"
+              "                aero_xlorie_log(\"[c-render] frames_presented=%lu\", g_frames_presented);\n"
               "            }\n"
               "        }\n"
               "    }"
@@ -172,7 +328,7 @@ jobs:
           assert old_swap in rtxt, "eglSwapBuffers block not found in renderer.cpp"
           rtxt = rtxt.replace(old_swap, new_swap, 1)
           open(p_ren, "w", encoding="utf-8").write(rtxt)
-          print("Patched renderer.cpp with frame & non-black pixel telemetry.")
+          print("Patched renderer.cpp with direct C telemetry.")
           PY
           # Build strictly arm64-v8a to keep CI fast and lean
           python3 - "${X11_SRC}/lorie/build.gradle" <<'PY'

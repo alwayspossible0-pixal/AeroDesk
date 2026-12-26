@@ -246,9 +246,9 @@ jobs:
 
           # --- 3. renderer.cpp ---
           rtxt = open(p_ren, "r", encoding="utf-8").read()
+          rtxt = 'extern "C" void aero_xlorie_log(const char* fmt, ...);\n' + rtxt
           old_egl = "    log(\"Xlorie: Initialized EGL version %d.%d\\n\", major, minor);"
           new_egl = (
-              "    extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
               "    aero_xlorie_log(\"[c-render] egl_init ok=1 ver=%d.%d err=0x%x\", major, minor, eglGetError());\n"
               "    log(\"Xlorie: Initialized EGL version %d.%d\\n\", major, minor);"
           )
@@ -261,7 +261,6 @@ jobs:
               "        return vprintEglError(\"eglCreateWindowSurface failed\", __LINE__);"
           )
           new_sfc = (
-              "    extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
               "    sfc = eglCreateWindowSurface(egl_display, cfg, win, nullptr);\n"
               "    aero_xlorie_log(\"[c-render] egl_surface ok=%d w=%d h=%d err=0x%x\", sfc != EGL_NO_SURFACE ? 1 : 0, width, height, eglGetError());\n"
               "    if (sfc == EGL_NO_SURFACE)\n"
@@ -278,7 +277,6 @@ jobs:
               "    {\n"
               "        static int g_last_bw = -1, g_last_bh = -1, g_last_ew = -1, g_last_eh = -1;\n"
               "        if (g_last_bw != (int)desc->width || g_last_bh != (int)desc->height || g_last_ew != expectedW || g_last_eh != expectedH) {\n"
-              "            extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
               "            g_last_bw = (int)desc->width; g_last_bh = (int)desc->height; g_last_ew = expectedW; g_last_eh = expectedH;\n"
               "            aero_xlorie_log(\"[c-render] root_buffer_attached w=%u h=%u fmt=%d expected=%dx%d\", desc->width, desc->height, desc->format, expectedW, expectedH);\n"
               "        }\n"
@@ -295,7 +293,6 @@ jobs:
           )
           new_swap = (
               "    {\n"
-              "        extern \"C\" void aero_xlorie_log(const char* fmt, ...);\n"
               "        static unsigned long g_frames_presented = 0;\n"
               "        static bool g_first_checked = false;\n"
               "        if (!g_first_checked && win) {\n"
